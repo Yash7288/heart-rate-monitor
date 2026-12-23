@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Heart rate camera</title>
+<meta name="claude:search" content="A one-page camera tool that estimates heart rate from a face. Press one button, hold still for 3 seconds, and it shows your photo with beats per minute and the pulse wave. Deep red page with a large camera frame. Also known as a webcam pulse meter, rPPG or remote photoplethysmography demo.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;800&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#7d0f22;--deep:#570815;--ink:#fff;--soft:#ffd3d0;--btn:#fff}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;min-height:100dvh;background:var(--bg);color:var(--ink);font:500 16px/1.5 Figtree,system-ui,sans-serif;display:grid;place-items:center;padding:20px 16px}
+main{width:min(100%,900px);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(20px,5vw,56px);align-items:center}
+h1{font-size:clamp(32px,5vw,46px);line-height:1.05;font-weight:800;margin:0 0 12px;text-wrap:balance}
+p{margin:0}
+[hidden]{display:none!important}
+#stage{position:relative;aspect-ratio:4/5;border-radius:24px;overflow:hidden;background:var(--deep)}
+video,#photo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#stage svg{position:absolute;inset:0;width:100%;height:100%}
+#ring{transition:stroke-dashoffset .2s linear}
+#msg{color:var(--soft);min-height:3em}
+#num{font-size:clamp(84px,15vw,140px);font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
+#num small{font-size:22px;margin-left:8px}
+#wave{display:block;width:100%;height:72px;margin:12px 0}
+button{font:800 18px Figtree,system-ui,sans-serif;min-height:56px;width:100%;border:0;border-radius:16px;background:var(--btn);color:var(--bg);cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+button:focus-visible{outline:3px solid var(--soft);outline-offset:3px}
+#note{font-size:14px;color:var(--soft);margin-top:14px}
+@media(max-width:600px){main{grid-template-columns:minmax(0,1fr);gap:16px}#stage{width:min(100%,48dvh);justify-self:center}h1{margin-bottom:6px}#wave{height:52px;margin:6px 0}}
+@media(prefers-reduced-motion:reduce){#ring{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <div id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="photo" width="480" height="600" hidden></canvas>
+    <svg id="guide" viewBox="0 0 400 500" fill="none" aria-hidden="true">
+      <ellipse cx="200" cy="230" rx="112" ry="155" stroke="#ffffff70" stroke-width="4"/>
+      <ellipse id="ring" cx="200" cy="230" rx="112" ry="155" stroke="#fff" stroke-width="8" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100" stroke-linecap="butt"/>
+    </svg>
+  </div>
+  <section>
+    <h1 id="title">Wait for the Surprise, bitch</h1>
+    <div id="num" hidden><span id="bpm"></span><small>BPM</small></div>
+    <canvas id="wave" aria-hidden="true"></canvas>
+    <p id="msg" role="status">Face a window or lamp, fill the oval, and hold still for 3 seconds.</p>
+    <button id="go">Take photo</button>
+    <p id="note">Take care dear.</p>
+  </section>
+</main>
+
+<script id="dsp">
+// ---------- Signal processing: face colour over time -> BPM ----------
+const FS = 30; // samples per second after resampling
+
+// Camera frames arrive unevenly, so interpolate them onto a steady 30 Hz grid.
+// samples: [{t (seconds), r, g, b}]
+function resample(samples) {
+  const out = [], end = samples[samples.length - 1].t;
+  let j = 0;
+  for (let i = 0; samples[0].t + i / FS <= end; i++) {
+    const t = samples[0].t + i / FS;
+    while (j < samples.length - 2 && samples[j + 1].t < t) j++;
+    const a = samples[j], b = samples[j + 1], k = (t - a.t) / (b.t - a.t || 1);
+    out.push([a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k]);
+  }
+  return out;
+}
+
+// POS algorithm (Wang et al., 2017): combines R, G and B so that lighting and
+// motion changes mostly cancel and the blood-volume pulse remains.
+function pos(rgb) {
+  const L = Math.round(1.6 * FS), h = new Array(rgb.length).fill(0);
+  const sd = a => { const m = a.reduce((s, v) => s + v, 0) / a.length; return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / a.length); };
+  for (let s = 0; s + L <= rgb.length; s++) {
+    const win = rgb.slice(s, s + L), mean = [0, 1, 2].map(c => win.reduce((sum, p) => sum + p[c], 0) / L);
+    const x = [], y = [];
+    for (const p of win) {
+      const r = p[0] / mean[0], g = p[1] / mean[1], b = p[2] / mean[2];
+      x.push(g - b); y.push(g + b - 2 * r);
+    }
+    const a = sd(x) / (sd(y) || 1), w = x.map((v, i) => v + a * y[i]);
+    const m = w.reduce((sum, v) => sum + v, 0) / L;
+    for (let i = 0; i < L; i++) h[s + i] += w[i] - m;
+  }
+  return h;
+}
+
+// Strongest frequency between 45 and 180 BPM, and how much it stands out (0-1).
+function spectrumPeak(sig) {
+  const N = sig.length, mean = sig.reduce((s, v) => s + v, 0) / N, P = [];
+  for (let bpm = 45; bpm <= 180; bpm++) {
+    let re = 0, im = 0;
+    for (let i = 0; i < N; i++) {
+      const w = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1)); // Hann window
+      const ph = 2 * Math.PI * (bpm / 60) * i / FS, v = (sig[i] - mean) * w;
+      re += v * Math.cos(ph); im += v * Math.sin(ph);
+    }
+    P.push({ bpm, p: re * re + im * im });
+  }
+  const top = P.reduce((a, b) => b.p > a.p ? b : a);
+  const total = P.reduce((s, q) => s + q.p, 0) || 1;
+  const near = P.filter(q => Math.abs(q.bpm - top.bpm) <= 7).reduce((s, q) => s + q.p, 0);
+  return { bpm: top.bpm, quality: near / total };
+}
+
+// Returns { bpm, ok }. ok is false when the pulse is too weak to trust:
+// the peak must stand out, and both parts of the recording must agree.
+function heartRate(samples) {
+  const sig = pos(resample(samples)), cut = Math.floor(sig.length * 0.6);
+  const all = spectrumPeak(sig), a = spectrumPeak(sig.slice(0, cut)), b = spectrumPeak(sig.slice(-cut));
+  const ok = all.quality > 0.5 && Math.abs(a.bpm - all.bpm) <= 6 && Math.abs(b.bpm - all.bpm) <= 6;
+  return { bpm: all.bpm, quality: all.quality, ok };
+}
+</script>
+
+<script>
+{
+const $ = id => document.getElementById(id), SECONDS = 3, SETTLE = 0.5;
+const video = $('video'), small = document.createElement('canvas');
+small.width = 120; small.height = 150;
+const sctx = small.getContext('2d', { willReadFrequently: true });
+let stream = null;
+
+// Draw the centre 4:5 crop, the same part of the video the page shows.
+function drawCrop(ctx, w, h) {
+  const vw = video.videoWidth, vh = video.videoHeight, cw = Math.min(vw, vh * 0.8), ch = cw / 0.8;
+  ctx.drawImage(video, (vw - cw) / 2, (vh - ch) / 2, cw, ch, 0, 0, w, h);
+}
+
+// Average colour of skin-like pixels inside the oval.
+function readFace() {
+  drawCrop(sctx, 120, 150);
+  const d = sctx.getImageData(0, 0, 120, 150).data;
+  let r = 0, g = 0, b = 0, n = 0, inside = 0;
+  for (let y = 0; y < 150; y++) for (let x = 0; x < 120; x++) {
+    if (((x - 60) / 31) ** 2 + ((y - 69) / 43) ** 2 > 1) continue;
+    inside++;
+    const i = (y * 120 + x) * 4, R = d[i], G = d[i + 1], B = d[i + 2];
+    if (R > 35 && R < 250 && R > G && R > B * 1.05) { r += R; g += G; b += B; n++; }
+  }
+  return { r: r / n, g: g / n, b: b / n, skin: n / inside };
+}
+
+function drawWave(sig) {
+  const c = $('wave'), k = devicePixelRatio || 1, w = c.width = c.clientWidth * k, h = c.height = c.clientHeight * k, x = c.getContext('2d');
+  x.strokeStyle = '#ffd3d0'; x.lineWidth = 3 * k; x.lineJoin = 'round'; x.beginPath();
+  if (!sig || sig.length < 60) { x.moveTo(0, h / 2); x.lineTo(w, h / 2); x.stroke(); return; }
+  const avg = (i, n) => { let s = 0, m = 0; for (let j = Math.max(0, i - n); j <= Math.min(sig.length - 1, i + n); j++) { s += sig[j]; m++; } return s / m; };
+  const v = sig.map((_, i) => avg(i, 2) - avg(i, 15)).slice(20, -20).slice(-180), top = Math.max(...v.map(Math.abs)) || 1;
+  v.forEach((y, i) => x.lineTo(i / (v.length - 1) * w, h / 2 - y / top * h * 0.44));
+  x.stroke();
+}
+
+const say = t => { $('msg').textContent = t; };
+const nextFrame = () => new Promise(done => {
+  const t = setTimeout(done, 500); // keep going if the camera stalls
+  const f = () => { clearTimeout(t); done(); };
+  video.requestVideoFrameCallback ? video.requestVideoFrameCallback(f) : requestAnimationFrame(f);
+});
+
+function stop() {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null;
+}
+
+async function measure() {
+  if (!navigator.mediaDevices?.getUserMedia) throw { name: 'NotAllowedError' };
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
+  video.srcObject = stream;
+  await video.play();
+  const samples = [], t0 = performance.now();
+  let lost = 0, drawn = 0;
+  for (;;) {
+    await nextFrame();
+    if (document.hidden) throw new Error('Keep this tab open while it measures, then try again.');
+    if (stream.getTracks()[0].readyState === 'ended') throw new Error('The camera stopped. Try again.');
+    const t = (performance.now() - t0) / 1000 - SETTLE, f = readFace();
+    if (t < 0) { say('Get your face in the oval…'); continue; } // let auto-exposure settle
+    if (f.skin < 0.4) {
+      if (++lost > 45) throw new Error('No face in the oval. Move closer, add light in front of you, and try again.');
+      continue;
+    }
+    samples.push({ t, ...f });
+    $('ring').setAttribute('stroke-dashoffset', Math.max(0, 100 - t / SECONDS * 100));
+    say(`Hold still… ${Math.max(0, Math.ceil(SECONDS - t))} s`);
+    if (t - drawn > 0.3 && samples.length > 60) { drawn = t; drawWave(pos(resample(samples.slice(-240)))); }
+    if (t >= SECONDS) break;
+  }
+  if (samples.length < SECONDS * 12) throw new Error('The camera is too slow here. Add light or close other apps, then try again.');
+  drawCrop($('photo').getContext('2d'), 480, 600);
+  $('photo').hidden = false; $('guide').style.display = 'none';
+  return { ...heartRate(samples), wave: pos(resample(samples)) };
+}
+
+$('go').onclick = async () => {
+  $('go').disabled = true; $('num').hidden = true; $('title').hidden = false; $('photo').hidden = true;
+  $('guide').style.display = ''; $('ring').setAttribute('stroke-dashoffset', 100);
+  drawWave(); say('Starting the camera…');
+  try {
+    const res = await measure();
+    drawWave(res.wave);
+    // 3 s is too short for the reliability check (res.ok), so always show the number as a guess.
+    $('bpm').textContent = res.bpm; $('num').hidden = false; $('title').hidden = true;
+    say('A rough guess from 3 seconds of video. It can be well off.');
+  } catch (e) {
+    say(e.name === 'NotAllowedError' ? 'The camera is blocked. Allow it for this page, or open the page in Chrome or Safari.'
+      : e.name === 'NotFoundError' ? 'No camera found on this device.'
+      : e.name === 'NotReadableError' ? 'Another app is using the camera. Close it and try again.' : e.message);
+  }
+  stop();
+  $('go').disabled = false; $('go').textContent = 'Take another photo';
+};
+drawWave();
+}
+</script>
+</body>
+</html>
